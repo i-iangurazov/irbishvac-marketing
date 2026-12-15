@@ -36,7 +36,8 @@ from marketing_os_agent.domain.install_audit import INSTALL_FAIL, INSTALL_PASS, 
 from marketing_os_agent.domain.install_evening_report import InstallEveningReportService
 from marketing_os_agent.domain.owner_mapping import OwnerResolver
 from marketing_os_agent.domain.pm_audit import PM_FAIL, PM_PASS, PM_SKIP, PMAuditService
-from marketing_os_agent.domain.reports import ReportService, month_bounds, select_campaigns_starting_between, week_bounds
+from marketing_os_agent.domain.formatting import format_friday_roundup_email
+from marketing_os_agent.domain.reports import ReportService, build_friday_overdue_summary, month_bounds, select_campaigns_starting_between, week_bounds
 from marketing_os_agent.domain.service_titan_audit import (
     ServiceTitanAuditLoop,
     ServiceTitanAuditService,
@@ -2940,6 +2941,78 @@ class MarketingOsAgentTests(unittest.TestCase):
         self.assertEqual(len(sections["Not completed, needs rollover"]), 3)
         self.assertEqual(len(sections["Canceled"]), 1)
         self.assertEqual(len(sections["Coming next week"]), 1)
+
+    def test_friday_overdue_counts_current_deadlines_once_per_task(self) -> None:
+        items = [
+            task("old", "In Progress", owner_name="Adele", deadline=date(2026, 6, 15)),
+            task("delayed", "Delayed", deadline=date(2026, 12, 14)),
+            task("blocked", "Blocked", deadline=date(2026, 12, 14)),
+            task("review", "Needs Review", deadline=date(2026, 12, 14)),
+            task("not-started", "Not Started", deadline=date(2026, 12, 14)),
+            task("today", "In Progress", deadline=date(2026, 12, 15)),
+            task("moved", "Delayed", deadline=date(2026, 12, 18), original_deadline=date(2026, 7, 1)),
+            task("undated", "Blocked", deadline=None),
+            task("future", "In Progress", owner_name="Ilias", deadline=date(2026, 12, 18)),
+            task("unassigned", "In Progress", owner_name=None, deadline=date(2026, 12, 14)),
+        ]
+        for status in ("Completed", "Canceled", "Archived", ""):
+            items.append(task(f"excluded-{status}", status, deadline=date(2026, 7, 1)))
+        items.append(items[1])
+        summary = build_friday_overdue_summary(items, date(2026, 12, 15))
+        self.assertEqual(summary.total, 6)
+        self.assertEqual(dict(summary.owner_counts), {"Emil": 4, "Adele": 1, "Ilias": 0, "Unassigned": 1})
+
+    def test_friday_roundup_preserves_owners_and_counts_in_slack_and_email(self) -> None:
+        items = [
+            task("done", "Completed", name="Done task", deadline=date(2026, 5, 15)),
+            task("delayed", "Delayed", name="Delayed task", deadline=date(2026, 5, 14), notes="Vendor delay"),
+            task("blocked", "Blocked", name="Blocked task", owner_name="Adele", deadline=date(2026, 5, 14), needs="Approval"),
+            task("canceled", "Canceled", name="Canceled task", deadline=date(2026, 5, 15)),
+            task("next", "In Progress", name="Next week task", owner_name=None, deadline=date(2026, 5, 18)),
+            task("sunday", "Not Started", name="Sunday task", owner_name="Ilias", deadline=date(2026, 5, 17)),
+        ]
+        with patch.object(self.h.claude, "draft_friday_roundup", side_effect=AssertionError("Roundup facts must not be rewritten")):
+            body = self.h.reports.friday_roundup(items, datetime(2026, 5, 15, 16, tzinfo=timezone.utc))
+        self.assertEqual(self.h.slack.messages[0][1], body)
+        subject, email_body, recipients, html = self.h.reports.email.sent[0]
+        self.assertEqual(email_body, body)
+        self.assertIn("Friday Marketing Roundup", subject)
+        self.assertEqual(recipients, [self.h.settings.tim_email, self.h.settings.vadim_email])
+        for output in (body, html or ""):
+            self.assertIn("Team total (unique overdue tasks): 2", output)
+            self.assertIn("Emil: 1", output)
+            self.assertIn("Adele: 1", output)
+            self.assertIn("Ilias: 0", output)
+            self.assertIn("Not completed, needs rollover", output)
+            for name in ("Done task", "Delayed task", "Canceled task"):
+                self.assertIn(f"{name} - Owner: Emil", output)
+            self.assertIn("Blocked task - Owner: Adele", output)
+            self.assertIn("Next week task - Owner: Unassigned", output)
+            self.assertIn("Sunday task - Owner: Ilias", output)
+        self.assertIn("Not completed, needs rollover (3)", body)
+        self.assertEqual(self.h.notion.comments, [])
+        self.assertEqual(self.h.notion.flags, [])
+        self.assertEqual(self.h.notion.original_deadlines, [])
+        self.assertEqual(self.h.notion.last_reminders, [])
+
+    def test_friday_shared_owners_and_html_escaping(self) -> None:
+        shared = replace(
+            task("shared", "In Progress", name="Copy <review>", deadline=date(2026, 12, 14)),
+            owners=[owner("Emil"), owner("Adele & Team"), owner("Emil")],
+        )
+        summary = build_friday_overdue_summary([shared, shared], date(2026, 12, 15))
+        self.assertEqual(summary.total, 1)
+        self.assertEqual(dict(summary.owner_counts), {"Emil": 1, "Adele & Team": 1})
+        self.assertTrue(summary.has_shared_tasks)
+        sections = self.h.reports.build_friday_sections([shared], date(2026, 12, 14), date(2026, 12, 20), date(2026, 12, 21), date(2026, 12, 27))
+        text, html = format_friday_roundup_email(sections, date(2026, 12, 14), date(2026, 12, 20), overdue=summary)
+        self.assertIn("Owner: Emil, Adele & Team", text)
+        self.assertIn("Owner: Emil, Adele &amp; Team", html)
+        self.assertIn("Copy &lt;review&gt;", html)
+        self.assertIn("Shared overdue tasks count once", text)
+        empty = build_friday_overdue_summary([], date(2026, 12, 15))
+        self.assertEqual(empty.total, 0)
+        self.assertEqual(empty.owner_counts, [])
 
     def test_monday_push_groups_tasks_by_owner(self) -> None:
         grouped = self.h.reports.monday_push(
@@ -6180,11 +6253,23 @@ class MarketingOsAgentTests(unittest.TestCase):
         parsed = client.parse_task(page)
         self.assertEqual(parsed.name, "Create a client base")
         self.assertEqual(parsed.owner_name, "Meerim Chukaeva")
+        self.assertEqual([item.name for item in parsed.assigned_owners], ["Meerim Chukaeva"])
         self.assertEqual(parsed.deadline, date(2026, 5, 21))
         self.assertEqual(parsed.status, "In Progress")
         self.assertEqual(parsed.priority, "Critical")
         self.assertEqual(parsed.department, "SEO")
         self.assertIsNone(parsed.deadline_at)
+
+    def test_parses_all_responsible_people_without_changing_primary_owner(self) -> None:
+        client = NotionClient(self.h.settings)
+        page = {"id": "shared", "properties": {"Person": {"people": [
+            {"id": "emil", "name": "Emil", "person": {"email": "emil@example.com"}},
+            {"id": "adele", "name": "Adele", "person": {"email": "adele@example.com"}},
+        ]}}}
+        parsed = client.parse_task(page)
+        self.assertEqual(parsed.owner_name, "Emil")
+        self.assertEqual([item.name for item in parsed.assigned_owners], ["Emil", "Adele"])
+        self.assertEqual(parsed.owner_email, "emil@example.com")
 
     def test_parses_task_deadline_time_and_optional_reminder_state(self) -> None:
         reminder_settings = settings(

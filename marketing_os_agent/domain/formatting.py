@@ -4,12 +4,14 @@ from datetime import date
 from html import escape
 from typing import Iterable
 
-from ..models import Campaign, Task
+from ..models import Campaign, OverdueSummary, Task
 
 
-def task_line(task: Task) -> str:
+def task_line(task: Task, *, include_owner: bool = False) -> str:
     campaign = f" | Campaign: {', '.join(task.linked_campaign_names or task.linked_campaign_ids)}" if task.linked_campaign_ids else ""
-    return f"- {task.name} | {task.status} | due {task.deadline_iso}{campaign}"
+    owner_names = ", ".join(dict.fromkeys(owner.name or owner.email or owner.notion_user_id for owner in task.assigned_owners)) or "Unassigned"
+    owner = f" | Owner: {owner_names}" if include_owner else ""
+    return f"- {task.name}{owner} | {task.status} | due {task.deadline_iso}{campaign}"
 
 
 def status_update_text(task: Task) -> str:
@@ -69,6 +71,7 @@ def format_friday_roundup_email(
     week_start: date,
     week_end: date,
     *,
+    overdue: OverdueSummary,
     preview: bool = False,
 ) -> tuple[str, str]:
     title = "Friday Marketing Roundup"
@@ -91,11 +94,20 @@ def format_friday_roundup_email(
         "Coming next week": "Coming next week",
     }
     summary = " | ".join(f"{labels[name]}: {counts[name]}" for name in section_order)
+    overdue_title = f"Overdue by owner as of {_display_date(overdue.as_of)}"
+    overdue_rule = f"Open tasks with a current due date before {overdue.as_of.isoformat()}; tasks due today or later and tasks without a due date are excluded."
+    rollover_rule = f"Needs rollover is the team-wide list due through {week_end.isoformat()}, including upcoming deadlines. Sections can overlap."
+    owner_lines = [f"{name}: {count}" for name, count in overdue.owner_counts]
+    shared_note = "Shared overdue tasks count once for each assigned owner and once in the team total." if overdue.has_shared_tasks else ""
 
     text_lines = []
     if preview:
         text_lines.extend(["TEST PREVIEW - no Slack message was posted.", ""])
-    text_lines.extend([title, subtitle, "", "Summary", summary])
+    text_lines.extend([title, subtitle, "", "Team-wide summary", summary, rollover_rule, "", overdue_title, f"Team total (unique overdue tasks): {overdue.total}"])
+    text_lines.extend(owner_lines or ["None"])
+    text_lines.append(overdue_rule)
+    if shared_note:
+        text_lines.append(shared_note)
     for name in section_order:
         text_lines.extend(["", f"{name} ({counts[name]})"])
         lines = [_clean_task_line(item) for item in sections.get(name, [])]
@@ -119,6 +131,14 @@ def format_friday_roundup_email(
         )
 
     preview_html = '<div class="banner">Test preview. No Slack message was posted.</div>' if preview else ""
+    owner_html = "".join(f"<li>{escape(line)}</li>" for line in owner_lines) or '<li>None</li>'
+    overdue_html = (
+        f'<section><h2>{escape(overdue_title)}</h2>'
+        f'<p><strong>Team total (unique overdue tasks): {overdue.total}</strong></p>'
+        f'<ul>{owner_html}</ul><p class="empty">{escape(overdue_rule)}</p>'
+        + (f'<p class="empty">{escape(shared_note)}</p>' if shared_note else "")
+        + '</section>'
+    )
     html = f"""<!doctype html>
 <html>
   <head>
@@ -228,7 +248,8 @@ def format_friday_roundup_email(
         </div>
         <div class="content">
           {preview_html}
-          <div class="summary"><strong>Summary:</strong> {escape(summary)}</div>
+          <div class="summary"><strong>Team-wide summary:</strong> {escape(summary)}<br>{escape(rollover_rule)}</div>
+          {overdue_html}
           {''.join(html_sections)}
           <div class="footer">Generated from Notion task data by Marketing OS Agent.</div>
         </div>
