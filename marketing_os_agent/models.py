@@ -61,6 +61,11 @@ class Task:
     dependency_task_ids: list[str] = field(default_factory=list)
     deadline_at: datetime | None = None
     last_reminder_sent_at: datetime | None = None
+    owners: list[Owner] = field(default_factory=list)
+
+    @property
+    def assigned_owners(self) -> list[Owner]:
+        return self.owners or ([self.owner] if self.owner else [])
 
     @property
     def owner_name(self) -> str:
@@ -80,6 +85,14 @@ class Task:
 
     def is_open(self) -> bool:
         return self.status in OPEN_STATUSES
+
+
+@dataclass(frozen=True)
+class OverdueSummary:
+    as_of: date
+    total: int
+    owner_counts: list[tuple[str, int]]
+    has_shared_tasks: bool = False
 
 
 @dataclass(frozen=True)

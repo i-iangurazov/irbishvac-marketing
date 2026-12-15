@@ -19,7 +19,7 @@ from .domain.install_evening_report import InstallEveningReportService, InstallE
 from .domain.owner_mapping import OwnerResolver
 from .domain.pm_audit import PM_AUDIT_TEST_MESSAGE, PMAuditService, PMAuditSummary
 from .domain.formatting import format_friday_roundup_email
-from .domain.reports import ReportService, month_bounds, quarter_bounds, week_bounds
+from .domain.reports import ReportService, build_friday_overdue_summary, month_bounds, quarter_bounds, week_bounds
 from .domain.recurring_report import RecurringReportService
 from .domain.service_titan_audit import (
     ServiceTitanAuditLoop,
@@ -949,14 +949,17 @@ class AgentApp:
         week_start, week_end = week_bounds(now.date())
         next_start = week_end + timedelta(days=1)
         next_end = next_start + timedelta(days=6)
+        tasks = self.notion.query_all_tasks()
         sections = self.reports.build_friday_sections(
-            self.notion.query_all_tasks(),
+            tasks,
             week_start,
             week_end,
             next_start,
             next_end,
         )
-        body, html_body = format_friday_roundup_email(sections, week_start, week_end, preview=True)
+        body, html_body = format_friday_roundup_email(
+            sections, week_start, week_end, overdue=build_friday_overdue_summary(tasks, now.date()), preview=True,
+        )
         sent = self.email.send_email("[Test] Friday Marketing Roundup Preview", body, cleaned_recipients, html_body=html_body)
         logger.info("email_test_completed", extra={"sent": sent, "recipients": cleaned_recipients})
         return sent, cleaned_recipients

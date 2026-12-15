@@ -7,7 +7,7 @@ from ..clients.claude import ClaudeClient
 from ..clients.email_client import EmailClient
 from ..clients.slack import SlackClient
 from ..config import Settings
-from ..models import Campaign, OPEN_STATUSES, Task
+from ..models import Campaign, OPEN_STATUSES, OverdueSummary, Task
 from ..persistence import Persistence
 from .formatting import campaign_brief_line, format_friday_roundup_email, section, task_line
 from .owner_mapping import OwnerResolver
@@ -96,12 +96,15 @@ class ReportService:
             next_start = end + timedelta(days=1)
             next_end = next_start + timedelta(days=6)
             sections = self.build_friday_sections(tasks, start, end, next_start, next_end)
-            body = self.claude.draft_friday_roundup(sections)
+            overdue = build_friday_overdue_summary(tasks, now.date())
+            body, email_html = format_friday_roundup_email(sections, start, end, overdue=overdue)
             self.slack.post_message(self.settings.slack_marketing_ops_channel_id, body)
             recipients = [email for email in [self.settings.tim_email, self.settings.vadim_email] if email]
-            email_text, email_html = format_friday_roundup_email(sections, start, end)
-            self.email.send_email("Friday Marketing Roundup", email_text, recipients, html_body=email_html)
-            self.db.log_run_complete(run_id, "completed", {"sections": {k: len(v) for k, v in sections.items()}})
+            self.email.send_email("Friday Marketing Roundup", body, recipients, html_body=email_html)
+            self.db.log_run_complete(run_id, "completed", {
+                "sections": {k: len(v) for k, v in sections.items()},
+                "overdue": {"as_of": overdue.as_of.isoformat(), "total": overdue.total, "by_owner": overdue.owner_counts},
+            })
             logger.info("scheduled_job_completed", extra={"job": "friday_roundup"})
             return body
         except Exception as exc:
@@ -128,18 +131,18 @@ class ReportService:
         for task in tasks:
             in_week = task.deadline is not None and week_start <= task.deadline <= week_end
             if task.status == "Completed" and in_week:
-                sections["Completed"].append(task_line(task))
+                sections["Completed"].append(task_line(task, include_owner=True))
             if task.status == "Delayed":
                 reason = task.notes_issues or "reason missing"
-                sections["Delayed, with new deadline and reason"].append(f"{task_line(task)} | reason: {reason}")
+                sections["Delayed, with new deadline and reason"].append(f"{task_line(task, include_owner=True)} | reason: {reason}")
             if task.status == "Blocked":
-                sections["Blocked"].append(f"{task_line(task)} | needs: {task.needs_from_others or 'not specified'}")
+                sections["Blocked"].append(f"{task_line(task, include_owner=True)} | needs: {task.needs_from_others or 'not specified'}")
             if task.status in FRIDAY_ROLLOVER_STATUSES and task.deadline and task.deadline <= week_end:
-                sections[FRIDAY_ROLLOVER_SECTION].append(_task_line_with_original_deadline(task))
+                sections[FRIDAY_ROLLOVER_SECTION].append(_task_line_with_original_deadline(task, include_owner=True))
             if task.status == "Canceled" and in_week:
-                sections["Canceled"].append(task_line(task))
+                sections["Canceled"].append(task_line(task, include_owner=True))
             if task.status in {"Not Started", "In Progress", "Needs Review"} and task.deadline and next_start <= task.deadline <= next_end:
-                sections["Coming next week"].append(task_line(task))
+                sections["Coming next week"].append(task_line(task, include_owner=True))
         return sections
 
     def monthly_kickoff(self, campaigns: list[Campaign], now: datetime) -> str:
@@ -211,8 +214,36 @@ def _moved_to_week(task: Task, start: date, end: date) -> bool:
     return bool(task.deadline and task.original_deadline and task.original_deadline < start <= task.deadline <= end)
 
 
-def _task_line_with_original_deadline(task: Task) -> str:
-    line = task_line(task)
+def build_friday_overdue_summary(tasks: list[Task], as_of: date) -> OverdueSummary:
+    counts: dict[str, int] = {}
+    names: dict[str, str] = {}
+    seen: set[str] = set()
+    total = 0
+    has_shared_tasks = False
+    for task in tasks:
+        if task.id in seen or not task.is_open():
+            continue
+        seen.add(task.id)
+        owners = {
+            owner.notion_user_id or owner.email or owner.name: owner.name or owner.email or owner.notion_user_id
+            for owner in task.assigned_owners
+        } or {"": "Unassigned"}
+        for owner_id, name in owners.items():
+            names[owner_id] = name
+            counts.setdefault(owner_id, 0)
+        if not task.deadline or task.deadline >= as_of:
+            continue
+        total += 1
+        has_shared_tasks = has_shared_tasks or len(owners) > 1
+        for owner_id in owners:
+            counts[owner_id] += 1
+    owner_counts = [(names[owner_id], count) for owner_id, count in counts.items()]
+    owner_counts.sort(key=lambda item: (-item[1], item[0].casefold()))
+    return OverdueSummary(as_of, total, owner_counts, has_shared_tasks)
+
+
+def _task_line_with_original_deadline(task: Task, *, include_owner: bool = False) -> str:
+    line = task_line(task, include_owner=include_owner)
     if task.original_deadline and task.deadline and task.original_deadline != task.deadline:
         line = f"{line} | original due {task.original_deadline.isoformat()}"
     return line

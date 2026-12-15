@@ -37,6 +37,11 @@ Friday 4 PM:
 
 - `#marketing-ops` receives the Friday roundup, including not-completed tasks that need rollover.
 - Tim and Vadim receive the same roundup by email.
+- Every task lists all responsible people from the configured Notion owner property (`Person` in Task Manager), or `Unassigned`.
+- The overdue summary shows a separate count for each owner and the unique team total, using the report date in the configured timezone. Only open tasks with a current deadline before that date count; tasks due today, future deadlines, undated tasks, and terminal/archived tasks do not count.
+- Shared overdue tasks count for each assigned owner but only once in the team total. An owner with open tasks and no overdue tasks is shown with zero.
+- The rollover list still includes open tasks due through Sunday and is labeled as team-wide; its count is not the overdue total. Sections can overlap.
+- Slack and email render the same deterministic summary and task details so owner names and counts cannot be dropped during AI rewriting. Generating the roundup does not update Notion tasks.
 
 Emil reviews the Friday roundup for marketing output and follow-up.
 

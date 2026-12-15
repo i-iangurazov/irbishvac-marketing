@@ -334,8 +334,8 @@ class NotionClient:
 
     def parse_task(self, page: dict[str, Any]) -> Task:
         props = page.get("properties", {})
-        owner = _first_person(props.get("Owner"))
-        owner = _first_person(_prop(props, self.settings.notion_task_owner_property, ["Person"])) or owner
+        owners = _people(_prop(props, self.settings.notion_task_owner_property, ["Person"])) or _people(props.get("Owner"))
+        owner = owners[0] if owners else None
         status = _normalize_mapped_value(
             _select_name(_prop(props, self.settings.notion_task_status_property, [])),
             self.settings.task_status_map,
@@ -350,6 +350,7 @@ class NotionClient:
             id=page["id"],
             name=_title(_prop(props, self.settings.notion_task_name_property, ["Name"])),
             owner=owner,
+            owners=owners,
             deadline=parse_notion_date(deadline_start),
             original_deadline=parse_notion_date(_date_start(_prop(props, self.settings.notion_task_original_deadline_property, []))),
             status=status,
@@ -628,12 +629,15 @@ def _last_edited_time(prop: dict[str, Any] | None) -> str | None:
 
 
 def _first_person(prop: dict[str, Any] | None) -> Owner | None:
-    people = (prop or {}).get("people", [])
-    if not people:
-        return None
-    person = people[0]
-    person_info = person.get("person") or {}
-    return Owner(notion_user_id=person.get("id", ""), name=person.get("name", ""), email=person_info.get("email", ""))
+    people = _people(prop)
+    return people[0] if people else None
+
+
+def _people(prop: dict[str, Any] | None) -> list[Owner]:
+    return [
+        Owner(notion_user_id=person.get("id", ""), name=person.get("name", ""), email=(person.get("person") or {}).get("email", ""))
+        for person in (prop or {}).get("people", [])
+    ]
 
 
 def last_edited_or_now(task: Task) -> str:
